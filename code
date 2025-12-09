@@ -1,18 +1,21 @@
-import os, sys, json, warnings
+import os, sys, json, warnings, inspect
 warnings.filterwarnings("ignore")
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import geopandas as gpd
+
 from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.isotonic import IsotonicRegression
-from sklearn.metrics import roc_auc_score, average_precision_score, brier_score_loss, roc_curve, precision_recall_curve
+from sklearn.metrics import (roc_auc_score, average_precision_score, brier_score_loss,
+                             roc_curve, precision_recall_curve)
 from joblib import dump
-# 可选依赖
+
+# Optional models / libs
 try:
     import xgboost as xgb
 except Exception:
@@ -24,6 +27,8 @@ except Exception:
 try:
     import rasterio
     from rasterio.windows import Window
+    from rasterio.vrt import WarpedVRT
+    from rasterio.enums import Resampling
 except Exception:
     rasterio = None
 
@@ -36,94 +41,133 @@ except Exception:
 from shapely.geometry import box
 from tqdm import tqdm
 
+# --------------------------- CONFIG ---------------------------
 CFG = dict(
-    ROOT        = r"E:/博士/河南+山东论文/南四湖",
-    POINTS_FILE = r"E:/博士/河南+山东论文/南四湖/南四湖全数据.xls",   # 你已提值到点后的表（CSV/XLS/XLSX均可）
-    SHEET_NAME  = "南四湖全数据",                                    # 如果是 Excel，可改工作表名/索引
-    TARGET_COLS = ["F-"],     # 自动识别目标列
-    PRIOR_COL   = "prior",                          # 必须存在
-    GT_THRESH   = 1.0,                                   # GB/T 14848-2017 饮用水限值
-    CRS_PROJ    = "EPSG:4326",                          # 用于分块的投影（UTM50N）
-    N_FOLDS     = 5, 
-    BLOCK_KM    = 8,                                     # 鱼网分块尺寸（km），若无分区矢量
-    ALPHA       = 0.7,                                   # PGD 权重（真值：alpha；先验：1-alpha；B先验：1-alpha）
-    LEARNERS    = ["rf","xgb","lgb"],                    # 需安装相应包
+    ROOT        = r"I:/博士/A河南+山东论文/南四湖",
+    POINTS_FILE = r"I:/博士/A河南+山东论文/南四湖/南四湖全数据.xls",
+    SHEET_NAME  = "南四湖全数据",
+    GROUP_SHP   = r"I:/博士/A河南+山东论文/底图/南四湖研究区域.shp",
+
+    TARGET_COLS = ["F-", "F", "F_mgL", "氟"],
+    PRIOR_COL   = "prior",
+    GT_THRESH   = 1.0,
+
+    CRS_PROJ    = "EPSG:4326",
+    N_FOLDS     = 5,
+    BLOCK_KM    = 8,
+
     RANDOM_STATE= 65,
-    ENABLE_MAP  = False,                                 # 若提供栅格栈则设 True 做整幅制图
-    TEMPLATE    = r"E:/博士/河南+山东论文/遥感/南四湖dem.tif",
-    BASIN_MASK  = r"E:/博士/河南+山东论文/遥感/南四湖dem.tif",
-    PRIOR_TIF   = r"E:/博士/河南+山东论文/遥感/prior.tif",
-    RASTER_STACK= [  # 与点表中同名的栅格（按需填写，ENABLE_MAP=True 才会用到）
-        r"E:/博士/河南+山东论文/遥感/prior.tif",
-        r"E:/博士/河南+山东论文/遥感/ai.tif",
-        r"E:/博士/河南+山东论文/遥感/LSTD.tif",
-        r"E:/博士/河南+山东论文/遥感/LSTN.tif",
-        r"E:/博士/河南+山东论文/遥感/ndvi.tif",
-        r"E:/博士/河南+山东论文/遥感/ndvi_iqr.tif",
-        r"E:/博士/河南+山东论文/遥感/ndwi.tif",
-        r"E:/博士/河南+山东论文/遥感/ndbi.tif",
-        r"E:/博士/河南+山东论文/遥感/ppt_sum_30d_to_sample.tif",
-        r"E:/博士/河南+山东论文/遥感/ppt_sum_60d_to_sample.tif",
-        r"E:/博士/河南+山东论文/遥感/南四湖dem.tif",
-        r"E:/博士/河南+山东论文/遥感/slope.tif",
-        r"E:/博士/河南+山东论文/遥感/twi.tif",
-        r"E:/博士/河南+山东论文/遥感/flowacc_log.tif",
-        r"E:/博士/河南+山东论文/遥感/distriver.tif",
-        r"E:/博士/河南+山东论文/遥感/distlake.tif",
-        r"E:/博士/河南+山东论文/遥感/pH.tif",
-        r"E:/博士/河南+山东论文/遥感/clay.tif",
-    ],
-    GROUP_SHP   = r"E:/博士/河南+山东论文/底图/南四湖研究区域.shp",   # 可留空：''
-    OUTDIR      = r"E:/博士/河南+山东论文/outputs_nansihu_main_points"
+    TEACHER_MODEL = ["rf","xgb","lgb"],
+    STUDENT_MODELS= ["rf","xgb","lgb"],
+    ALPHA       = 0.7,
+    LAMBDA_SOFT = 0.5,
+
+    STUDENT_WHITELIST = [
+        "prior","AI","LSTD","LSTN","ndvi","NDWI","VIIRS","降雨30天","降雨60天",
+        "dem","slope","twi","hand","flowacc_log",
+        "距河","距湖","酸碱"],
+
+    ENABLE_MAP  = False,
+    TEMPLATE    = r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/南四湖dem.tif",
+    BASIN_MASK  = r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/南四湖dem.tif",
+    RASTER_STACK= [
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/prior.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/AI.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/LSTD.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/LSTN.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/ndvi.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/NDWI.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/降雨30天.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/降雨60天.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/南四湖dem.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/slope.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/twi.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/VIIRS.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/flowacc_log.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/距河.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/距湖.tif",
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/酸碱.tif",       
+       ],
+
+    OUTDIR      = r"I:/博士/A河南+山东论文/outputs_nansihu_distill_pgd"
 )
 
+STANDARD_RENAMES = {
+    "南四湖dem": "dem",
+    "DEM": "dem",
+    "elevation": "dem",
+    "flowalog": "flowacc_log",
+    "distriver": "距河",
+    "dist_river": "距河",
+    "distlake": "距湖",
+    "dist_lake": "距湖",
+    "ai": "AI",
+    "ndwi": "NDWI",
+    "viirs": "VIIRS",
+}
+
+WATER_WELL_KEYWORDS = [
+    "静水位","井深","well","head","water_level","depth",
+    "硫酸","氯离","硝酸","亚硝","氨氮","溶解性","总氮","总磷","碳酸氢",
+    "钠","钾","镁","钙","砷","铁","锰",
+    "TDS","EC","ORP","温度","temp","T_","pH"
+]
+
+# ------------------------ Utilities ------------------------
 def read_points_table(path, sheet=0, target_candidates=None, prior_col="prior"):
     p = Path(path)
-    if p.suffix.lower() in [".xls",".xlsx"]:
+    if p.suffix.lower() in [".xls", ".xlsx"]:
         df = pd.read_excel(p, sheet_name=sheet)
     else:
         df = pd.read_csv(p, encoding="utf-8", engine="python")
-    # 目标列
+
+    for k, v in STANDARD_RENAMES.items():
+        if k in df.columns and v not in df.columns:
+            df = df.rename(columns={k: v})
+
     target_col = None
-    if target_candidates is None: target_candidates = ["F_mgL"]
+    target_candidates = target_candidates or ["F_mgL"]
     low = {c.lower(): c for c in df.columns}
     for cand in target_candidates:
         if cand in df.columns: target_col = cand; break
         if cand.lower() in low: target_col = low[cand.lower()]; break
     if target_col is None:
         raise RuntimeError(f"未找到目标列（请检查列名）：{target_candidates}")
-    df = df.rename(columns={target_col:"F_mgL"})
+    df = df.rename(columns={target_col: "F_mgL"})
     df["F_mgL"] = pd.to_numeric(df["F_mgL"], errors="coerce")
-    # 坐标列（可选）
-    lon = None; lat=None
-    for c in ["lon","经度","Longitude","x","X"]:
-        if c in df.columns: lon = c; break
-    for c in ["lat","纬度","Latitude","y","Y"]:
-        if c in df.columns: lat = c; break
-    # 特征列 = 数值列 - 排除
-    drop_cols = set(["F_mgL","y_gt1","r","c","id","well_id","wellid","sample_id"])
-    if lon: drop_cols.add(lon)
-    if lat: drop_cols.add(lat)
-    num_cols = [c for c,d in zip(df.columns, df.dtypes) if np.issubdtype(d, np.number)]
-    feat_cols = [c for c in num_cols if c not in drop_cols]
-    # 必须包含 prior
-    if prior_col not in df.columns:
-        raise RuntimeError(f"未找到先验列 '{prior_col}'，请在表中包含该字段。")
-    if prior_col not in feat_cols:
-        feat_cols = [prior_col] + feat_cols
-    # 建立 GeoDataFrame（如有坐标）
+
+    lon = next((c for c in ["lon","经度","Longitude","x","X"] if c in df.columns), None)
+    lat = next((c for c in ["lat","纬度","Latitude","y","Y"] if c in df.columns), None)
+
     if lon and lat:
         gdf = gpd.GeoDataFrame(df, geometry=gpd.points_from_xy(df[lon], df[lat]), crs="EPSG:4326")
         gdf = gdf.to_crs(CFG["CRS_PROJ"])
-        gdf["x"] = gdf.geometry.x; gdf["y"] = gdf.geometry.y
         df = gdf
-    return df, feat_cols
+
+    drop_cols = set(["F_mgL","y_gt1","r","c","id","well_id","wellid","sample_id"])
+    if lon: drop_cols.add(lon)
+    if lat: drop_cols.add(lat)
+    if isinstance(df, gpd.GeoDataFrame) and getattr(df, "geometry", None) is not None:
+        drop_cols.add(df.geometry.name)
+
+    num_cols = df.select_dtypes(include="number").columns.tolist()
+    feat_all_numeric = [c for c in num_cols if c not in drop_cols]
+
+    if prior_col not in df.columns:
+        raise RuntimeError(f"未找到先验列 '{prior_col}'，请在表中包含该字段。")
+
+    return df, feat_all_numeric
+
+
+def is_water_well_col(colname: str) -> bool:
+    name = str(colname).lower()
+    for kw in WATER_WELL_KEYWORDS:
+        if str(kw).lower() in name:
+            return True
+    return False
 
 def build_groups(points_df):
-
-    from pathlib import Path
     shp = CFG.get("GROUP_SHP","") or ""
-    # 1) 优先用分区矢量
     if isinstance(points_df, gpd.GeoDataFrame) and shp and Path(shp).exists():
         try:
             polys = gpd.read_file(shp)
@@ -135,18 +179,16 @@ def build_groups(points_df):
         except Exception as e:
             print("[WARN] 分区 shapefile 读取失败，改用鱼网：", e)
 
-    # 2) 自适应鱼网
     if not isinstance(points_df, gpd.GeoDataFrame):
         n = len(points_df); return np.arange(n) % CFG["N_FOLDS"]
 
     crs_str = (points_df.crs.to_string() if points_df.crs is not None else "").upper()
-
     if "EPSG:4326" in crs_str or "WGS84" in crs_str or "WGS 84" in crs_str:
         lons = points_df.geometry.x.values
         lats = points_df.geometry.y.values
-        lat0 = np.nanmedian(lats)                 # 中位纬度近似
-        km_per_deg_lat = 111.32                   # 1°lat ≈ 111.32 km
-        km_per_deg_lon = 111.32*np.cos(np.deg2rad(lat0))  # 1°lon ≈ 111.32·cosφ
+        lat0 = np.nanmedian(lats)
+        km_per_deg_lat = 111.32
+        km_per_deg_lon = 111.32*np.cos(np.deg2rad(lat0))
         dlat = CFG["BLOCK_KM"]/km_per_deg_lat
         dlon = CFG["BLOCK_KM"]/km_per_deg_lon
         gx = np.floor(lons/dlon).astype(int)
@@ -160,13 +202,130 @@ def build_groups(points_df):
     gy = np.floor(ys/step).astype(int)
     return (gx.astype(str)+"_"+gy.astype(str))
 
-def make_clf(name="rf"):
+# ---------- raster helpers ----------
+def _std_name_from_path(p: Path):
+    stem = p.stem
+    mapping = {
+        "南四湖dem": "dem",
+        "distriver": "距河",
+        "dist_river": "距河",
+        "distlake": "距湖",
+        "dist_lake": "距湖",
+    }
+    return mapping.get(stem, stem)
+
+def _read_clean(arr: np.ndarray, nodata):
+    arr = arr.astype("float32", copy=False)
+    if nodata is not None:
+        arr = np.where(arr == nodata, np.nan, arr)
+    arr[~np.isfinite(arr)] = np.nan
+    return arr
+
+# ============== 按需对齐（WarpedVRT） & 重采样策略 ==============
+def pick_resampling(feat_name: str) -> "Resampling":
+    if rasterio is None:
+        return None
+    fn = feat_name.lower()
+    if ("mask" in fn) or ("class" in fn):
+        return Resampling.nearest
+    return Resampling.bilinear
+
+def open_reader_flex(src_path, ref_crs, ref_T, ref_W, ref_H, resampling):
+    ds = rasterio.open(src_path)
+    same = (ds.crs == ref_crs) and \
+           np.allclose(tuple(ds.transform), tuple(ref_T), atol=1e-9) and \
+           (ds.width == ref_W) and (ds.height == ref_H)
+    if same:
+        return ds, None
+    vrt = WarpedVRT(
+        ds,
+        dst_crs=ref_crs,
+        dst_transform=ref_T,
+        dst_width=ref_W,
+        dst_height=ref_H,
+        resampling=resampling
+    )
+    return vrt, ds
+
+def _read_window_force_shape(reader, win: Window, h: int, w: int, resampling, fill_value=None):
+    """
+    不使用 boundless。若直接读取失败（例如窗口部分越界），
+    自动裁剪到 reader 范围读取，再贴回 (h,w) 画布。
+    """
+    kw = dict(window=win, out_shape=(1, h, w))
+    if resampling is not None:
+        kw["resampling"] = resampling
+    try:
+        arr = reader.read(1, **kw)
+    except Exception:
+        # 手工拼贴
+        rH, rW = reader.height, reader.width
+        left, top = int(win.col_off), int(win.row_off)
+        right, bottom = left + int(win.width), top + int(win.height)
+        il = max(0, left); it = max(0, top)
+        ir = min(rW, right); ib = min(rH, bottom)
+        out = np.full((h, w), np.nan, dtype="float32")
+        if (il < ir) and (it < ib):
+            subwin = Window(il, it, ir - il, ib - it)
+            subh, subw = int(ib - it), int(ir - il)
+            subkw = dict(window=subwin, out_shape=(1, subh, subw))
+            if resampling is not None:
+                subkw["resampling"] = resampling
+            sub = reader.read(1, **subkw).astype("float32")
+            r0, c0 = it - top, il - left
+            out[r0:r0+subh, c0:c0+subw] = sub
+        arr = out
+    nod = getattr(reader, "nodata", None)
+    try:
+        if nod is None and isinstance(reader, WarpedVRT):
+            nod = reader.src.nodata  # 尝试从基底拿 nodata
+    except Exception:
+        pass
+    arr = _read_clean(arr, nod)
+    if fill_value is not None:
+        arr = np.where(np.isnan(arr), fill_value, arr)
+    return arr
+
+# ------------------------ Estimator builders ------------------------
+def make_estimator(name="rf", task="clf"):
+    if task == "clf":
+        if name=="rf":
+            return Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("sc",  StandardScaler(with_mean=False)),
+                ("est", RandomForestClassifier(
+                    n_estimators=800, min_samples_leaf=2, n_jobs=-1,
+                    random_state=CFG["RANDOM_STATE"]
+                ))
+            ])
+        if name=="xgb" and xgb is not None:
+            return Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("sc",  StandardScaler(with_mean=False)),
+                ("est", xgb.XGBClassifier(
+                    n_estimators=1200, learning_rate=0.03, max_depth=6,
+                    subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
+                    eval_metric="logloss", random_state=CFG["RANDOM_STATE"]
+                ))
+            ])
+        if name=="lgb" and lgb is not None:
+            return Pipeline([
+                ("imp", SimpleImputer(strategy="median")),
+                ("sc",  StandardScaler(with_mean=False)),
+                ("est", lgb.LGBMClassifier(
+                    n_estimators=1500, learning_rate=0.03, subsample=0.8,
+                    colsample_bytree=0.8, reg_lambda=1.0, max_depth=-1,
+                    objective="binary", random_state=CFG["RANDOM_STATE"]
+                ))
+            ])
+        return make_estimator("rf", task="clf")
+
     if name=="rf":
         return Pipeline([
             ("imp", SimpleImputer(strategy="median")),
             ("sc",  StandardScaler(with_mean=False)),
-            ("est", RandomForestClassifier(
-                n_estimators=200, min_samples_leaf=2, n_jobs=-1,
+            ("est", RandomForestRegressor(
+                n_estimators=800, min_samples_leaf=2, n_jobs=-1,
                 random_state=CFG["RANDOM_STATE"]
             ))
         ])
@@ -174,23 +333,24 @@ def make_clf(name="rf"):
         return Pipeline([
             ("imp", SimpleImputer(strategy="median")),
             ("sc",  StandardScaler(with_mean=False)),
-            ("est", xgb.XGBClassifier(
-                n_estimators=200, learning_rate=0.03, max_depth=6,
+            ("est", xgb.XGBRegressor(
+                n_estimators=1200, learning_rate=0.03, max_depth=6,
                 subsample=0.8, colsample_bytree=0.8, reg_lambda=1.0,
-                eval_metric="logloss", random_state=CFG["RANDOM_STATE"]
+                objective="reg:squarederror", random_state=CFG["RANDOM_STATE"]
             ))
         ])
     if name=="lgb" and lgb is not None:
         return Pipeline([
             ("imp", SimpleImputer(strategy="median")),
             ("sc",  StandardScaler(with_mean=False)),
-            ("est", lgb.LGBMClassifier(
-                n_estimators=200, learning_rate=0.03, subsample=0.8,
+            ("est", lgb.LGBMRegressor(
+                n_estimators=1500, learning_rate=0.03, subsample=0.8,
                 colsample_bytree=0.8, reg_lambda=1.0, max_depth=-1,
-                objective="binary", random_state=CFG["RANDOM_STATE"]
+                objective="regression", random_state=CFG["RANDOM_STATE"]
             ))
         ])
-    return make_clf("rf")
+    return make_estimator("rf", task="reg")
+
 
 def ece_score(y_true, y_prob, n_bins=10):
     bins = np.linspace(0,1,n_bins+1)
@@ -202,165 +362,285 @@ def ece_score(y_true, y_prob, n_bins=10):
         ece += m.sum()/n * abs(y_prob[m].mean() - y_true[m].mean())
     return ece
 
-def train_with_pgd(A_df, feat_cols, learners):
-    """返回：每模型的 oof_raw、oof_cal、models、calibrator、metrics"""
-    # 目标
+
+# ------------------------ Training (Teacher) ------------------------
+def train_teacher(A_df, full_feat_cols, model_name="rf"):
     y_true = (pd.to_numeric(A_df["F_mgL"], errors="coerce") > CFG["GT_THRESH"]).astype(int).values
+    A = A_df.reset_index(drop=True)
+    groups = build_groups(A)
+
+    X = A[full_feat_cols].values
+    oof = np.zeros(len(A))
+    gkf = GroupKFold(n_splits=CFG["N_FOLDS"])
+    for fi, (tr, va) in enumerate(gkf.split(A, y_true, groups=groups)):
+        clf = make_estimator(model_name, task="clf")
+        clf.fit(X[tr], y_true[tr])
+        oof[va] = clf.predict_proba(X[va])[:,1]
+        try:
+            auc = roc_auc_score(y_true[va], oof[va]); aupr = average_precision_score(y_true[va], oof[va])
+            print(f"[Teacher-{model_name}] Fold {fi+1}: AUC={auc:.3f}  AUPRC={aupr:.3f}")
+        except Exception:
+            pass
+
+    auc  = roc_auc_score(y_true, oof)
+    aupr = average_precision_score(y_true, oof)
+    brier= brier_score_loss(y_true, oof)
+    ece  = ece_score(y_true, oof, n_bins=10)
+    print(f"[Teacher-{model_name}] OOF: AUC={auc:.3f}  AUPRC={aupr:.3f}  Brier={brier:.3f}  ECE={ece:.3f}")
+
+    if HAS_PLOT:
+        fpr, tpr, _ = roc_curve(y_true, oof)
+        prec, rec, _ = precision_recall_curve(y_true, oof)
+        out_fig = Path(CFG["OUTDIR"], "figs"); out_fig.mkdir(parents=True, exist_ok=True)
+        plt.figure(); plt.plot(fpr,tpr); plt.plot([0,1],[0,1],'--'); plt.xlabel("FPR"); plt.ylabel("TPR")
+        plt.title(f"Teacher ROC OOF - {model_name}  AUC={auc:.3f}")
+        plt.tight_layout(); plt.savefig(out_fig/f"teacher_roc_{model_name}.png", dpi=300); plt.close()
+        plt.figure(); plt.plot(rec,prec); plt.xlabel("Recall"); plt.ylabel("Precision")
+        plt.title(f"Teacher PR OOF - {model_name}  AUPRC={aupr:.3f}")
+        plt.tight_layout(); plt.savefig(out_fig/f"teacher_pr_{model_name}.png", dpi=300); plt.close()
+
+    metrics = dict(AUC=auc, AUPRC=aupr, Brier=brier, ECE=ece)
+    return oof, metrics
+
+
+# ------------------------ Training (Student + PGD + Cal) ------------------------
+def _fit_with_weights(pipeline, X, y, w):
+    step_name = list(pipeline.named_steps.keys())[-1]
+    fit_sig = inspect.signature(pipeline.named_steps[step_name].fit)
+    if "sample_weight" in fit_sig.parameters:
+        pipeline.fit(X, y, **{f"{step_name}__sample_weight": w})
+    else:
+        pipeline.fit(X, y)
+
+def train_student_with_pgd(A_df, student_feat_cols, p_teacher, learners):
+    y_true = (pd.to_numeric(A_df["F_mgL"], errors="coerce") > CFG["GT_THRESH"]).astype(int).values
+    prior_lbl = (A_df[CFG["PRIOR_COL"]].values > 0.5).astype(int)
+    y_soft = CFG["LAMBDA_SOFT"]*y_true + (1-CFG["LAMBDA_SOFT"])*p_teacher
+
     A = A_df.reset_index(drop=True)
     groups = build_groups(A)
 
     results = {}
     for learner in learners:
-        # 构造 PGD 表：A 真值 + A 先验（两行同特征不同标签）
-        DF_A_true  = A[feat_cols].copy(); DF_A_true["y"] = y_true; DF_A_true["w"] = CFG["ALPHA"]
-        DF_A_prior = A[feat_cols].copy(); DF_A_prior["y"] = (A[CFG["PRIOR_COL"]].values>0.5).astype(int); DF_A_prior["w"] = 1-CFG["ALPHA"]
-        DF = pd.concat([DF_A_true, DF_A_prior], axis=0, ignore_index=True)
+        DF_soft  = A[student_feat_cols].copy(); DF_soft["y"] = y_soft;  DF_soft["w"] = CFG["ALPHA"]
+        DF_prior = A[student_feat_cols].copy(); DF_prior["y"] = prior_lbl.astype(float); DF_prior["w"] = 1-CFG["ALPHA"]
+        DF = pd.concat([DF_soft, DF_prior], axis=0, ignore_index=True)
 
-        gkf = GroupKFold(n_splits=CFG["N_FOLDS"])
         oof_raw = np.zeros(len(A)); models=[]
+        gkf = GroupKFold(n_splits=CFG["N_FOLDS"])
         for fi, (tr, va) in enumerate(gkf.split(A, y_true, groups=groups)):
-            # 映射到 DF 的索引（前半段是真值行）
             idx_tr = list(tr) + list(len(A)+tr)
-            Xtr = DF.iloc[idx_tr][feat_cols].values
+            Xtr = DF.iloc[idx_tr][student_feat_cols].values
             ytr = DF.iloc[idx_tr]["y"].values
             wtr = DF.iloc[idx_tr]["w"].values
-            Xva = A.iloc[va][feat_cols].values
+            Xva = A.iloc[va][student_feat_cols].values
             yva = y_true[va]
 
-            clf = make_clf(learner)
-            # 兼容 sample_weight 的不同写法
-            try: clf.fit(Xtr, ytr, est__sample_weight=wtr)
-            except Exception:
-                try: clf.fit(Xtr, ytr, sample_weight=wtr)
-                except Exception: clf.fit(Xtr, ytr)
+            reg = make_estimator(learner, task="reg")
+            _fit_with_weights(reg, Xtr, ytr, wtr)
 
-            models.append(clf)
-            oof_raw[va] = clf.predict_proba(Xva)[:,1]
+            models.append(reg)
+            oof_pred = reg.predict(Xva)
+            oof_raw[va] = np.clip(oof_pred, 0.0, 1.0)
             try:
                 auc = roc_auc_score(yva, oof_raw[va]); aupr = average_precision_score(yva, oof_raw[va])
-                print(f"[{learner}] Fold {fi+1}: AUC={auc:.3f}  AUPRC={aupr:.3f}")
+                print(f"[Student-{learner}-REG] Fold {fi+1}: AUC={auc:.3f}  AUPRC={aupr:.3f}")
             except Exception:
                 pass
 
-        # 等值回归（用 OOF 拟合单个校准器）
         ir = IsotonicRegression(out_of_bounds="clip")
         ir.fit(oof_raw, y_true)
         oof_cal = ir.predict(oof_raw)
 
-        # 指标
         auc  = roc_auc_score(y_true, oof_cal)
         aupr = average_precision_score(y_true, oof_cal)
         brier= brier_score_loss(y_true, oof_cal)
         ece  = ece_score(y_true, oof_cal, n_bins=10)
-        print(f"[{learner}] OOF: AUC={auc:.3f}  AUPRC={aupr:.3f}  Brier={brier:.3f}  ECE={ece:.3f}")
+        print(f"[Student-{learner}-REG] OOF: AUC={auc:.3f}  AUPRC={aupr:.3f}  Brier={brier:.3f}  ECE={ece:.3f}")
 
-        # 图
         if HAS_PLOT:
+            out_fig = Path(CFG["OUTDIR"], "figs"); out_fig.mkdir(parents=True, exist_ok=True)
             fpr, tpr, _ = roc_curve(y_true, oof_cal)
             prec, rec, _ = precision_recall_curve(y_true, oof_cal)
             plt.figure(); plt.plot(fpr,tpr); plt.plot([0,1],[0,1],'--'); plt.xlabel("FPR"); plt.ylabel("TPR")
-            plt.title(f"ROC (OOF) - {learner}  AUC={auc:.3f}")
-            Path(CFG["OUTDIR"], "figs").mkdir(parents=True, exist_ok=True)
-            plt.tight_layout(); plt.savefig(Path(CFG["OUTDIR"], "figs", f"roc_oof_{learner}.png"), dpi=300); plt.close()
+            plt.title(f"Student ROC OOF - {learner} (reg)  AUC={auc:.3f}")
+            plt.tight_layout(); plt.savefig(out_fig/f"student_roc_{learner}.png", dpi=300); plt.close()
             plt.figure(); plt.plot(rec,prec); plt.xlabel("Recall"); plt.ylabel("Precision")
-            plt.title(f"PR (OOF) - {learner}  AUPRC={aupr:.3f}")
-            plt.tight_layout(); plt.savefig(Path(CFG["OUTDIR"], "figs", f"pr_oof_{learner}.png"), dpi=300); plt.close()
-            # 可靠性
+            plt.title(f"Student PR OOF - {learner} (reg)  AUPRC={aupr:.3f}")
+            plt.tight_layout(); plt.savefig(out_fig/f"student_pr_{learner}.png", dpi=300); plt.close()
             def calib_curve(y,p,bins=10):
                 bins = np.linspace(0,1,bins+1); idx = np.digitize(p,bins)-1
                 xs,ys=[],[]
                 for b in range(len(bins)-1):
-                    m = idx==b
+                    m = (idx==b)
                     if m.sum()==0: continue
                     xs.append(p[m].mean()); ys.append(y[m].mean())
                 return np.array(xs), np.array(ys)
             xr,yr = calib_curve(y_true, oof_raw); xc,yc = calib_curve(y_true, oof_cal)
             plt.figure(); plt.plot([0,1],[0,1],'--'); plt.plot(xr,yr,'o-',label="Raw"); plt.plot(xc,yc,'s-',label="Isotonic")
-            plt.legend(); plt.xlabel("Predicted"); plt.ylabel("Observed"); plt.title(f"Reliability - {learner}")
-            plt.tight_layout(); plt.savefig(Path(CFG["OUTDIR"], "figs", f"reliability_{learner}.png"), dpi=300); plt.close()
+            plt.legend(); plt.xlabel("Predicted"); plt.ylabel("Observed"); plt.title(f"Student Reliability - {learner} (reg)")
+            plt.tight_layout(); plt.savefig(out_fig/f"student_reliability_{learner}.png", dpi=300); plt.close()
 
-        results[learner] = dict(models=models, calibrator=ir, oof_raw=oof_raw, oof_cal=oof_cal,
+        results[learner] = dict(models=models, calibrator=ir,
+                                oof_raw=oof_raw, oof_cal=oof_cal,
                                 metrics=dict(AUC=auc, AUPRC=aupr, Brier=brier, ECE=ece))
     return results
 
-def save_artifacts(results, feat_cols, A_df):
+
+# ------------------------ Save / Map ------------------------
+def save_artifacts_teacher(p_teacher, teacher_metrics, A_df):
     out = Path(CFG["OUTDIR"]); out.mkdir(parents=True, exist_ok=True)
-    # OOF 预测导出
     df = A_df.copy()
-    y_true = (pd.to_numeric(df["F_mgL"], errors="coerce") > CFG["GT_THRESH"]).astype(int).values
+    df["p_teacher_oof"] = p_teacher
+    df.to_csv(out/"teacher_oof.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame([dict(model=CFG["TEACHER_MODEL"], **teacher_metrics)]).to_csv(out/"teacher_metrics.csv",
+                                                                               index=False, encoding="utf-8-sig")
+
+
+def save_artifacts_student(results, student_feat_cols, A_df):
+    out = Path(CFG["OUTDIR"]); out.mkdir(parents=True, exist_ok=True)
+    df = A_df.copy()
     for name, res in results.items():
-        df[f"oof_raw_{name}"] = res["oof_raw"]
-        df[f"oof_cal_{name}"] = res["oof_cal"]
-    df.to_csv(out/"oof_predictions.csv", index=False, encoding="utf-8-sig")
-    # 指标
+        df[f"student_oof_raw_{name}"] = res["oof_raw"]
+        df[f"student_oof_cal_{name}"] = res["oof_cal"]
+    df.to_csv(out/"student_oof.csv", index=False, encoding="utf-8-sig")
     metrics = []
     for name, res in results.items():
         m = dict(learner=name); m.update(res["metrics"]); metrics.append(m)
-    pd.DataFrame(metrics).to_csv(out/"metrics_summary.csv", index=False, encoding="utf-8-sig")
-    # 保存模型与校准器
+    pd.DataFrame(metrics).to_csv(out/"student_metrics.csv", index=False, encoding="utf-8-sig")
     mdl_dir = out/"models"; mdl_dir.mkdir(exist_ok=True)
     for name, res in results.items():
         for i, m in enumerate(res["models"]):
-            dump(m, mdl_dir/f"{name}_fold{i+1}.joblib")
-        dump(res["calibrator"], mdl_dir/f"{name}_isotonic.joblib")
-    # 保存特征名单与配置
-    with open(out/"features.json","w",encoding="utf-8") as f:
-        json.dump(dict(features=feat_cols, cfg=CFG), f, ensure_ascii=False, indent=2)
+            dump(m, mdl_dir/f"student_{name}_fold{i+1}.joblib")
+        dump(res["calibrator"], mdl_dir/f"student_{name}_isotonic.joblib")
+    with open(out/"student_features.json","w",encoding="utf-8") as f:
+        json.dump(dict(student_features=student_feat_cols, cfg=CFG), f, ensure_ascii=False, indent=2)
 
-# （可选）整幅制图：需要提供栅格栈与掩膜/模板
-def tile_infer_map(results, feat_cols):
+
+def tile_infer_map(student_results, student_feat_cols):
     if not CFG["ENABLE_MAP"]:
         print("ENABLE_MAP=False，跳过整幅制图。"); return
     if rasterio is None:
         print("rasterio 未安装，无法制图。"); return
-    stacks = [Path(p) for p in CFG["RASTER_STACK"]]
-    with rasterio.open(CFG["TEMPLATE"]) as tmp:
-        prof = tmp.profile.copy(); H,W = tmp.height, tmp.width
-        prof.update(count=1, dtype="float32", compress="lzw")
-    with rasterio.open(CFG["BASIN_MASK"]) as msk:
-        mask = msk.read(1)
-    # 逐模型导出概率图
-    for name, res in results.items():
-        models = res["models"]; ir = res["calibrator"]
-        out_tif = Path(CFG["OUTDIR"], f"{name}_nansihu_prob_exceed_1.0mgL_calibrated.tif")
-        with rasterio.open(out_tif, "w", **prof) as dst:
-            TILE=1024
-            for r0 in tqdm(range(0,H,TILE), desc=f"tile infer - {name}"):
-                for c0 in range(0,W,TILE):
-                    h = min(TILE, H-r0); w = min(TILE, W-c0)
-                    win = Window(c0,r0,w,h)
-                    arrs=[]
-                    for rp in stacks:
-                        with rasterio.open(rp) as ds:
-                            arrs.append(ds.read(1, window=win))
-                    X = np.stack(arrs, axis=-1).reshape(-1, len(stacks))
-                    ps = np.zeros(X.shape[0], dtype=float)
-                    for m in models: ps += m.predict_proba(X)[:,1]
-                    ps /= max(1,len(models))
-                    ps = ir.predict(ps).reshape(h,w).astype("float32")
-                    submask = mask[r0:r0+h, c0:c0+w]
-                    ps[submask<=0] = 0.0
-                    dst.write(ps, 1, window=win)
-        print("Saved map:", out_tif)
 
+    stack_paths = [Path(p) for p in CFG["RASTER_STACK"]]
+    name2path = {_std_name_from_path(p): p for p in stack_paths}
+
+    missing = [c for c in student_feat_cols if c not in name2path]
+    if len(missing)>0:
+        raise RuntimeError(f"RASTER_STACK 缺少与学生特征同名的图层: {missing}")
+
+    with rasterio.open(CFG["TEMPLATE"]) as tmp:
+        prof = tmp.profile.copy()
+        H,W = tmp.height, tmp.width
+        T = tmp.transform
+        CRS = tmp.crs
+    prof.update(count=1, dtype="float32", compress="lzw")
+
+    # 掩膜：按需对齐 + 强制 (H,W)
+    mask_reader, mask_base = open_reader_flex(
+        CFG["BASIN_MASK"], CRS, T, W, H,
+        resampling=Resampling.nearest if rasterio is not None else None
+    )
+    try:
+        full_win = Window(0, 0, W, H)
+        mask_full = _read_window_force_shape(mask_reader, full_win, H, W, Resampling.nearest, fill_value=0.0)
+        mask_full = np.where(np.isfinite(mask_full), mask_full, 0.0)
+    finally:
+        try: mask_reader.close()
+        except: pass
+        if mask_base is not None:
+            try: mask_base.close()
+            except: pass
+
+    readers, bases, resamplers = {}, {}, {}
+    try:
+        for feat in student_feat_cols:
+            rp = str(name2path[feat])
+            rs = pick_resampling(feat)
+            rd, base = open_reader_flex(rp, CRS, T, W, H, resampling=rs)
+            readers[feat] = rd
+            bases[feat] = base
+            resamplers[feat] = rs
+
+        for name, res in student_results.items():
+            models = res["models"]; ir = res["calibrator"]
+            out_tif = Path(CFG["OUTDIR"], f"student_{name}_prob_exceed_1.0mgL_calibrated.tif")
+            with rasterio.open(out_tif, "w", **prof) as dst:
+                TILE=1024
+                for r0 in tqdm(range(0,H,TILE), desc=f"tile infer - student-{name}"):
+                    for c0 in range(0,W,TILE):
+                        h = min(TILE, H-r0); w = min(TILE, W-c0)
+                        win = Window(c0,r0,w,h)
+
+                        arrs = []
+                        for feat in student_feat_cols:
+                            arr = _read_window_force_shape(readers[feat], win, h, w, resamplers[feat])
+                            arrs.append(arr)
+                        X = np.stack(arrs, axis=-1).reshape(-1, len(student_feat_cols))
+
+                        ps = np.zeros(X.shape[0], dtype=float)
+                        valid_row = np.any(np.isfinite(X), axis=1)
+                        if valid_row.any():
+                            for m in models:
+                                ps[valid_row] += m.predict(X[valid_row])
+                            ps[valid_row] /= max(1,len(models))
+                        ps = np.clip(ps, 0.0, 1.0)
+                        ps = ir.predict(ps).reshape(h,w).astype("float32")
+
+                        submask = mask_full[r0:r0+h, c0:c0+w]
+                        ps[submask<=0] = 0.0
+
+                        dst.write(ps, 1, window=win)
+            print("Saved map:", out_tif)
+    finally:
+        for rd in readers.values():
+            try: rd.close()
+            except: pass
+        for bs in bases.values():
+            if bs is not None:
+                try: bs.close()
+                except: pass
+
+
+# ------------------------ Main ------------------------
 def main():
     Path(CFG["OUTDIR"]).mkdir(parents=True, exist_ok=True)
-    # 1) 读取点表与特征列
-    A_df, feat_cols = read_points_table(CFG["POINTS_FILE"], sheet=CFG["SHEET_NAME"],
-                                        target_candidates=CFG["TARGET_COLS"],
-                                        prior_col=CFG["PRIOR_COL"])
-    print("样本量:", len(A_df), " | 特征数:", len(feat_cols))
-    # 2) 训练 + 校准
-    results = train_with_pgd(A_df, feat_cols, CFG["LEARNERS"])
-    # 3) 导出产物
-    save_artifacts(results, feat_cols, A_df)
-    # 4) （可选）整幅制图
-    tile_infer_map(results, feat_cols)
+
+    A_df, feat_all_numeric = read_points_table(CFG["POINTS_FILE"], sheet=CFG["SHEET_NAME"],
+                                               target_candidates=CFG["TARGET_COLS"],
+                                               prior_col=CFG["PRIOR_COL"])
+    print(f"样本量: {len(A_df)} | 所有数值型列数: {len(feat_all_numeric)}")
+
+    white = [c for c in CFG["STUDENT_WHITELIST"] if c in A_df.columns]
+    white = [c for c in white if not is_water_well_col(c)]
+    seen=set(); white=[c for c in white if not (c in seen or seen.add(c))]
+
+    avail_feats = set(_std_name_from_path(Path(p)) for p in CFG["RASTER_STACK"])
+    student_feat_cols = [c for c in white if c in avail_feats]
+
+    if CFG["PRIOR_COL"] not in student_feat_cols and CFG["PRIOR_COL"] in avail_feats and CFG["PRIOR_COL"] in A_df.columns:
+        student_feat_cols = [CFG["PRIOR_COL"]] + student_feat_cols
+
+    dropped = [c for c in white if c not in student_feat_cols]
+    if dropped:
+        print("[INFO] 以下学生特征因缺少对应栅格而未用于训练/制图:", dropped)
+
+    print("学生模型使用的可栅格化特征 =", student_feat_cols)
+
+    p_teacher, teacher_metrics = train_teacher(A_df, feat_all_numeric, CFG["TEACHER_MODEL"])
+    save_artifacts_teacher(p_teacher, teacher_metrics, A_df)
+
+    stu_results = train_student_with_pgd(A_df, student_feat_cols, p_teacher, CFG["STUDENT_MODELS"])
+    save_artifacts_student(stu_results, student_feat_cols, A_df)
+
+    tile_infer_map(stu_results, student_feat_cols)
+
+    with open(Path(CFG["OUTDIR"], "config_used.json"), "w", encoding="utf-8") as f:
+        json.dump(CFG, f, ensure_ascii=False, indent=2)
+
     print("全部完成，产物在：", CFG["OUTDIR"])
+
 
 if __name__ == "__main__":
     main()
-A_df, feat_cols = read_points_table(CFG["POINTS_FILE"], sheet=CFG["SHEET_NAME"],
-                                    target_candidates=CFG["TARGET_COLS"],
-                                    prior_col=CFG["PRIOR_COL"])
-print("特征列 feat_cols =", feat_cols)
