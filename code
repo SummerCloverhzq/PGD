@@ -15,7 +15,6 @@ from sklearn.metrics import (roc_auc_score, average_precision_score, brier_score
                              roc_curve, precision_recall_curve)
 from joblib import dump
 
-# Optional models / libs
 try:
     import xgboost as xgb
 except Exception:
@@ -41,7 +40,6 @@ except Exception:
 from shapely.geometry import box
 from tqdm import tqdm
 
-# --------------------------- CONFIG ---------------------------
 CFG = dict(
     ROOT        = r"I:/博士/A河南+山东论文/南四湖",
     POINTS_FILE = r"I:/博士/A河南+山东论文/南四湖/南四湖全数据.xls",
@@ -61,6 +59,9 @@ CFG = dict(
     STUDENT_MODELS= ["rf","xgb","lgb"],
     ALPHA       = 0.7,
     LAMBDA_SOFT = 0.5,
+
+    CAL_FRAC    = 0.20,
+    CAL_MIN_GROUPS = 2,
 
     STUDENT_WHITELIST = [
         "prior","AI","LSTD","LSTN","ndvi","NDWI","VIIRS","降雨30天","降雨60天",
@@ -86,7 +87,7 @@ CFG = dict(
         r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/flowacc_log.tif",
         r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/距河.tif",
         r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/距湖.tif",
-        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/酸碱.tif",       
+        r"I:/博士/A河南+山东论文/南四湖/遥感/输出图/酸碱.tif",
        ],
 
     OUTDIR      = r"I:/博士/A河南+山东论文/outputs_nansihu_distill_pgd"
@@ -113,7 +114,6 @@ WATER_WELL_KEYWORDS = [
     "TDS","EC","ORP","温度","temp","T_","pH"
 ]
 
-# ------------------------ Utilities ------------------------
 def read_points_table(path, sheet=0, target_candidates=None, prior_col="prior"):
     p = Path(path)
     if p.suffix.lower() in [".xls", ".xlsx"]:
@@ -129,8 +129,12 @@ def read_points_table(path, sheet=0, target_candidates=None, prior_col="prior"):
     target_candidates = target_candidates or ["F_mgL"]
     low = {c.lower(): c for c in df.columns}
     for cand in target_candidates:
-        if cand in df.columns: target_col = cand; break
-        if cand.lower() in low: target_col = low[cand.lower()]; break
+        if cand in df.columns:
+            target_col = cand
+            break
+        if cand.lower() in low:
+            target_col = low[cand.lower()]
+            break
     if target_col is None:
         raise RuntimeError(f"未找到目标列（请检查列名）：{target_candidates}")
     df = df.rename(columns={target_col: "F_mgL"})
@@ -166,6 +170,7 @@ def is_water_well_col(colname: str) -> bool:
             return True
     return False
 
+
 def build_groups(points_df):
     shp = CFG.get("GROUP_SHP","") or ""
     if isinstance(points_df, gpd.GeoDataFrame) and shp and Path(shp).exists():
@@ -175,12 +180,17 @@ def build_groups(points_df):
                 polys = polys.to_crs(points_df.crs)
             sj = gpd.sjoin(points_df, polys.reset_index().rename(columns={"index":"pid"}),
                            how="left", predicate="intersects")
-            return sj["pid"].astype(str).fillna("miss").values
+            gids = sj["pid"].astype(str).fillna("miss").values
+            if len(pd.unique(gids)) >= int(CFG["N_FOLDS"]):
+                return gids
+            else:
+                print(f"[WARN] polygon 分组的唯一组数={len(pd.unique(gids))} < N_FOLDS={CFG['N_FOLDS']}，退回 grid blocking。")
         except Exception as e:
             print("[WARN] 分区 shapefile 读取失败，改用鱼网：", e)
 
     if not isinstance(points_df, gpd.GeoDataFrame):
-        n = len(points_df); return np.arange(n) % CFG["N_FOLDS"]
+        n = len(points_df)
+        return (np.arange(n) % CFG["N_FOLDS"]).astype(str)
 
     crs_str = (points_df.crs.to_string() if points_df.crs is not None else "").upper()
     if "EPSG:4326" in crs_str or "WGS84" in crs_str or "WGS 84" in crs_str:
@@ -202,7 +212,6 @@ def build_groups(points_df):
     gy = np.floor(ys/step).astype(int)
     return (gx.astype(str)+"_"+gy.astype(str))
 
-# ---------- raster helpers ----------
 def _std_name_from_path(p: Path):
     stem = p.stem
     mapping = {
@@ -221,7 +230,6 @@ def _read_clean(arr: np.ndarray, nodata):
     arr[~np.isfinite(arr)] = np.nan
     return arr
 
-# ============== 按需对齐（WarpedVRT） & 重采样策略 ==============
 def pick_resampling(feat_name: str) -> "Resampling":
     if rasterio is None:
         return None
@@ -247,18 +255,13 @@ def open_reader_flex(src_path, ref_crs, ref_T, ref_W, ref_H, resampling):
     )
     return vrt, ds
 
-def _read_window_force_shape(reader, win: Window, h: int, w: int, resampling, fill_value=None):
-    """
-    不使用 boundless。若直接读取失败（例如窗口部分越界），
-    自动裁剪到 reader 范围读取，再贴回 (h,w) 画布。
-    """
+def _read_window_force_shape(reader, win: "Window", h: int, w: int, resampling, fill_value=None):
     kw = dict(window=win, out_shape=(1, h, w))
     if resampling is not None:
         kw["resampling"] = resampling
     try:
         arr = reader.read(1, **kw)
     except Exception:
-        # 手工拼贴
         rH, rW = reader.height, reader.width
         left, top = int(win.col_off), int(win.row_off)
         right, bottom = left + int(win.width), top + int(win.height)
@@ -275,10 +278,11 @@ def _read_window_force_shape(reader, win: Window, h: int, w: int, resampling, fi
             r0, c0 = it - top, il - left
             out[r0:r0+subh, c0:c0+subw] = sub
         arr = out
+
     nod = getattr(reader, "nodata", None)
     try:
         if nod is None and isinstance(reader, WarpedVRT):
-            nod = reader.src.nodata  # 尝试从基底拿 nodata
+            nod = reader.src.nodata
     except Exception:
         pass
     arr = _read_clean(arr, nod)
@@ -286,7 +290,6 @@ def _read_window_force_shape(reader, win: Window, h: int, w: int, resampling, fi
         arr = np.where(np.isnan(arr), fill_value, arr)
     return arr
 
-# ------------------------ Estimator builders ------------------------
 def make_estimator(name="rf", task="clf"):
     if task == "clf":
         if name=="rf":
@@ -360,14 +363,16 @@ def ece_score(y_true, y_prob, n_bins=10):
         m = (idx==b)
         if m.sum()==0: continue
         ece += m.sum()/n * abs(y_prob[m].mean() - y_true[m].mean())
-    return ece
+    return float(ece)
 
 
-# ------------------------ Training (Teacher) ------------------------
 def train_teacher(A_df, full_feat_cols, model_name="rf"):
+    if isinstance(model_name, (list, tuple)):
+        model_name = model_name[0]
+
     y_true = (pd.to_numeric(A_df["F_mgL"], errors="coerce") > CFG["GT_THRESH"]).astype(int).values
     A = A_df.reset_index(drop=True)
-    groups = build_groups(A)
+    groups = np.asarray(build_groups(A))
 
     X = A[full_feat_cols].values
     oof = np.zeros(len(A))
@@ -403,7 +408,6 @@ def train_teacher(A_df, full_feat_cols, model_name="rf"):
     return oof, metrics
 
 
-# ------------------------ Training (Student + PGD + Cal) ------------------------
 def _fit_with_weights(pipeline, X, y, w):
     step_name = list(pipeline.named_steps.keys())[-1]
     fit_sig = inspect.signature(pipeline.named_steps[step_name].fit)
@@ -412,62 +416,136 @@ def _fit_with_weights(pipeline, X, y, w):
     else:
         pipeline.fit(X, y)
 
+def _split_train_cal_by_groups(tr_idx, groups, cal_frac=0.2, seed=65, min_groups=2):
+    tr_idx = np.asarray(tr_idx)
+    g_tr = np.asarray(groups)[tr_idx]
+    uniq = pd.unique(g_tr)
+
+    rng = np.random.RandomState(seed)
+    if len(uniq) >= min_groups:
+        n_cal_g = max(1, int(np.ceil(len(uniq) * cal_frac)))
+        n_cal_g = min(n_cal_g, max(1, len(uniq)-1))
+        cal_groups = rng.choice(uniq, size=n_cal_g, replace=False)
+        m_cal = np.isin(g_tr, cal_groups)
+        idx_cal = tr_idx[m_cal]
+        idx_fit = tr_idx[~m_cal]
+        if len(idx_fit) == 0 or len(idx_cal) == 0:
+            n_cal = max(1, int(np.ceil(len(tr_idx)*cal_frac)))
+            perm = rng.permutation(tr_idx)
+            idx_cal = perm[:n_cal]
+            idx_fit = perm[n_cal:]
+        return idx_fit, idx_cal
+    else:
+        n_cal = max(1, int(np.ceil(len(tr_idx)*cal_frac)))
+        perm = rng.permutation(tr_idx)
+        idx_cal = perm[:n_cal]
+        idx_fit = perm[n_cal:]
+        if len(idx_fit) == 0:
+            idx_fit = idx_cal
+        return idx_fit, idx_cal
+
+
 def train_student_with_pgd(A_df, student_feat_cols, p_teacher, learners):
     y_true = (pd.to_numeric(A_df["F_mgL"], errors="coerce") > CFG["GT_THRESH"]).astype(int).values
     prior_lbl = (A_df[CFG["PRIOR_COL"]].values > 0.5).astype(int)
     y_soft = CFG["LAMBDA_SOFT"]*y_true + (1-CFG["LAMBDA_SOFT"])*p_teacher
 
     A = A_df.reset_index(drop=True)
-    groups = build_groups(A)
+    groups = np.asarray(build_groups(A))
 
     results = {}
     for learner in learners:
-        DF_soft  = A[student_feat_cols].copy(); DF_soft["y"] = y_soft;  DF_soft["w"] = CFG["ALPHA"]
+        DF_soft  = A[student_feat_cols].copy(); DF_soft["y"] = y_soft;               DF_soft["w"] = CFG["ALPHA"]
         DF_prior = A[student_feat_cols].copy(); DF_prior["y"] = prior_lbl.astype(float); DF_prior["w"] = 1-CFG["ALPHA"]
         DF = pd.concat([DF_soft, DF_prior], axis=0, ignore_index=True)
 
-        oof_raw = np.zeros(len(A)); models=[]
+        oof_raw = np.zeros(len(A), dtype=float)
+        oof_cal = np.zeros(len(A), dtype=float)
+
+        fold_models = []
+        fold_calibrators = []
+
         gkf = GroupKFold(n_splits=CFG["N_FOLDS"])
-        for fi, (tr, va) in enumerate(gkf.split(A, y_true, groups=groups)):
-            idx_tr = list(tr) + list(len(A)+tr)
-            Xtr = DF.iloc[idx_tr][student_feat_cols].values
-            ytr = DF.iloc[idx_tr]["y"].values
-            wtr = DF.iloc[idx_tr]["w"].values
-            Xva = A.iloc[va][student_feat_cols].values
-            yva = y_true[va]
+        for fi, (tr, te) in enumerate(gkf.split(A, y_true, groups=groups)):
+            seed = int(CFG["RANDOM_STATE"] + 1000*fi + (abs(hash(str(learner))) % 997))
+            idx_fit, idx_cal = _split_train_cal_by_groups(
+                tr, groups,
+                cal_frac=float(CFG.get("CAL_FRAC", 0.2)),
+                seed=seed,
+                min_groups=int(CFG.get("CAL_MIN_GROUPS", 2))
+            )
+
+            idx_fit_df = np.concatenate([idx_fit, len(A) + idx_fit])
+            Xtr = DF.iloc[idx_fit_df][student_feat_cols].values
+            ytr = DF.iloc[idx_fit_df]["y"].values
+            wtr = DF.iloc[idx_fit_df]["w"].values
 
             reg = make_estimator(learner, task="reg")
             _fit_with_weights(reg, Xtr, ytr, wtr)
 
-            models.append(reg)
-            oof_pred = reg.predict(Xva)
-            oof_raw[va] = np.clip(oof_pred, 0.0, 1.0)
+            Xcal = A.iloc[idx_cal][student_feat_cols].values
+            pcal_raw = np.clip(reg.predict(Xcal), 0.0, 1.0)
+
+            ir = IsotonicRegression(out_of_bounds="clip")
+            ir.fit(pcal_raw, y_true[idx_cal])
+
+            Xte = A.iloc[te][student_feat_cols].values
+            pte_raw = np.clip(reg.predict(Xte), 0.0, 1.0)
+            pte_cal = np.clip(ir.predict(pte_raw), 0.0, 1.0)
+
+            oof_raw[te] = pte_raw
+            oof_cal[te] = pte_cal
+
+            fold_models.append(reg)
+            fold_calibrators.append(ir)
+
             try:
-                auc = roc_auc_score(yva, oof_raw[va]); aupr = average_precision_score(yva, oof_raw[va])
-                print(f"[Student-{learner}-REG] Fold {fi+1}: AUC={auc:.3f}  AUPRC={aupr:.3f}")
+                auc_raw = roc_auc_score(y_true[te], pte_raw)
+                aupr_raw = average_precision_score(y_true[te], pte_raw)
+                brier_raw = brier_score_loss(y_true[te], pte_raw)
+                ece_raw = ece_score(y_true[te], pte_raw, n_bins=10)
+
+                auc_cal = roc_auc_score(y_true[te], pte_cal)
+                aupr_cal = average_precision_score(y_true[te], pte_cal)
+                brier_cal = brier_score_loss(y_true[te], pte_cal)
+                ece_cal = ece_score(y_true[te], pte_cal, n_bins=10)
+
+                print(f"[Student-{learner}-REG] Fold {fi+1} (TEST): "
+                      f"RAW AUC={auc_raw:.3f} AUPRC={aupr_raw:.3f} Brier={brier_raw:.3f} ECE={ece_raw:.3f} | "
+                      f"CAL AUC={auc_cal:.3f} AUPRC={aupr_cal:.3f} Brier={brier_cal:.3f} ECE={ece_cal:.3f}")
             except Exception:
                 pass
-
-        ir = IsotonicRegression(out_of_bounds="clip")
-        ir.fit(oof_raw, y_true)
-        oof_cal = ir.predict(oof_raw)
 
         auc  = roc_auc_score(y_true, oof_cal)
         aupr = average_precision_score(y_true, oof_cal)
         brier= brier_score_loss(y_true, oof_cal)
         ece  = ece_score(y_true, oof_cal, n_bins=10)
-        print(f"[Student-{learner}-REG] OOF: AUC={auc:.3f}  AUPRC={aupr:.3f}  Brier={brier:.3f}  ECE={ece:.3f}")
+
+        auc_r  = roc_auc_score(y_true, oof_raw)
+        aupr_r = average_precision_score(y_true, oof_raw)
+        brier_r= brier_score_loss(y_true, oof_raw)
+        ece_r  = ece_score(y_true, oof_raw, n_bins=10)
+
+        print(f"[Student-{learner}-REG] OOF (LEAK-FREE, nested cal on TEST folds): "
+              f"RAW AUC={auc_r:.3f} AUPRC={aupr_r:.3f} Brier={brier_r:.3f} ECE={ece_r:.3f} | "
+              f"CAL AUC={auc:.3f} AUPRC={aupr:.3f} Brier={brier:.3f} ECE={ece:.3f}")
+
+        deploy_ir = IsotonicRegression(out_of_bounds="clip")
+        deploy_ir.fit(oof_raw, y_true)
 
         if HAS_PLOT:
             out_fig = Path(CFG["OUTDIR"], "figs"); out_fig.mkdir(parents=True, exist_ok=True)
+
             fpr, tpr, _ = roc_curve(y_true, oof_cal)
             prec, rec, _ = precision_recall_curve(y_true, oof_cal)
             plt.figure(); plt.plot(fpr,tpr); plt.plot([0,1],[0,1],'--'); plt.xlabel("FPR"); plt.ylabel("TPR")
-            plt.title(f"Student ROC OOF - {learner} (reg)  AUC={auc:.3f}")
+            plt.title(f"Student ROC OOF - {learner} (nested cal)  AUC={auc:.3f}")
             plt.tight_layout(); plt.savefig(out_fig/f"student_roc_{learner}.png", dpi=300); plt.close()
+
             plt.figure(); plt.plot(rec,prec); plt.xlabel("Recall"); plt.ylabel("Precision")
-            plt.title(f"Student PR OOF - {learner} (reg)  AUPRC={aupr:.3f}")
+            plt.title(f"Student PR OOF - {learner} (nested cal)  AUPRC={aupr:.3f}")
             plt.tight_layout(); plt.savefig(out_fig/f"student_pr_{learner}.png", dpi=300); plt.close()
+
             def calib_curve(y,p,bins=10):
                 bins = np.linspace(0,1,bins+1); idx = np.digitize(p,bins)-1
                 xs,ys=[],[]
@@ -476,25 +554,40 @@ def train_student_with_pgd(A_df, student_feat_cols, p_teacher, learners):
                     if m.sum()==0: continue
                     xs.append(p[m].mean()); ys.append(y[m].mean())
                 return np.array(xs), np.array(ys)
-            xr,yr = calib_curve(y_true, oof_raw); xc,yc = calib_curve(y_true, oof_cal)
-            plt.figure(); plt.plot([0,1],[0,1],'--'); plt.plot(xr,yr,'o-',label="Raw"); plt.plot(xc,yc,'s-',label="Isotonic")
-            plt.legend(); plt.xlabel("Predicted"); plt.ylabel("Observed"); plt.title(f"Student Reliability - {learner} (reg)")
+
+            xr, yr = calib_curve(y_true, oof_raw)
+            xc, yc = calib_curve(y_true, oof_cal)
+
+            plt.figure()
+            plt.plot([0,1],[0,1],'--')
+            plt.plot(xr,yr,'o-',label="Raw (OOF)")
+            plt.plot(xc,yc,'s-',label="Nested Isotonic (OOF)")
+            plt.legend()
+            plt.xlabel("Predicted"); plt.ylabel("Observed")
+            plt.title(f"Student Reliability - {learner} (leak-free nested cal)")
             plt.tight_layout(); plt.savefig(out_fig/f"student_reliability_{learner}.png", dpi=300); plt.close()
 
-        results[learner] = dict(models=models, calibrator=ir,
-                                oof_raw=oof_raw, oof_cal=oof_cal,
-                                metrics=dict(AUC=auc, AUPRC=aupr, Brier=brier, ECE=ece))
+        results[learner] = dict(
+            models=fold_models,
+            calibrator=deploy_ir,
+            fold_calibrators=fold_calibrators,
+            oof_raw=oof_raw,
+            oof_cal=oof_cal,
+            metrics=dict(AUC=auc, AUPRC=aupr, Brier=brier, ECE=ece,
+                         AUC_RAW=auc_r, AUPRC_RAW=aupr_r, Brier_RAW=brier_r, ECE_RAW=ece_r)
+        )
+
     return results
 
 
-# ------------------------ Save / Map ------------------------
 def save_artifacts_teacher(p_teacher, teacher_metrics, A_df):
     out = Path(CFG["OUTDIR"]); out.mkdir(parents=True, exist_ok=True)
     df = A_df.copy()
     df["p_teacher_oof"] = p_teacher
     df.to_csv(out/"teacher_oof.csv", index=False, encoding="utf-8-sig")
-    pd.DataFrame([dict(model=CFG["TEACHER_MODEL"], **teacher_metrics)]).to_csv(out/"teacher_metrics.csv",
-                                                                               index=False, encoding="utf-8-sig")
+    pd.DataFrame([dict(model=CFG["TEACHER_MODEL"], **teacher_metrics)]).to_csv(
+        out/"teacher_metrics.csv", index=False, encoding="utf-8-sig"
+    )
 
 
 def save_artifacts_student(results, student_feat_cols, A_df):
@@ -504,15 +597,23 @@ def save_artifacts_student(results, student_feat_cols, A_df):
         df[f"student_oof_raw_{name}"] = res["oof_raw"]
         df[f"student_oof_cal_{name}"] = res["oof_cal"]
     df.to_csv(out/"student_oof.csv", index=False, encoding="utf-8-sig")
+
     metrics = []
     for name, res in results.items():
         m = dict(learner=name); m.update(res["metrics"]); metrics.append(m)
     pd.DataFrame(metrics).to_csv(out/"student_metrics.csv", index=False, encoding="utf-8-sig")
+
     mdl_dir = out/"models"; mdl_dir.mkdir(exist_ok=True)
     for name, res in results.items():
         for i, m in enumerate(res["models"]):
             dump(m, mdl_dir/f"student_{name}_fold{i+1}.joblib")
-        dump(res["calibrator"], mdl_dir/f"student_{name}_isotonic.joblib")
+        dump(res["calibrator"], mdl_dir/f"student_{name}_isotonic_deploy.joblib")
+        try:
+            for i, ir in enumerate(res.get("fold_calibrators", [])):
+                dump(ir, mdl_dir/f"student_{name}_isotonic_fold{i+1}.joblib")
+        except Exception:
+            pass
+
     with open(out/"student_features.json","w",encoding="utf-8") as f:
         json.dump(dict(student_features=student_feat_cols, cfg=CFG), f, ensure_ascii=False, indent=2)
 
@@ -537,7 +638,6 @@ def tile_infer_map(student_results, student_feat_cols):
         CRS = tmp.crs
     prof.update(count=1, dtype="float32", compress="lzw")
 
-    # 掩膜：按需对齐 + 强制 (H,W)
     mask_reader, mask_base = open_reader_flex(
         CFG["BASIN_MASK"], CRS, T, W, H,
         resampling=Resampling.nearest if rasterio is not None else None
@@ -564,7 +664,8 @@ def tile_infer_map(student_results, student_feat_cols):
             resamplers[feat] = rs
 
         for name, res in student_results.items():
-            models = res["models"]; ir = res["calibrator"]
+            models = res["models"]
+            ir = res["calibrator"]
             out_tif = Path(CFG["OUTDIR"], f"student_{name}_prob_exceed_1.0mgL_calibrated.tif")
             with rasterio.open(out_tif, "w", **prof) as dst:
                 TILE=1024
@@ -603,13 +704,14 @@ def tile_infer_map(student_results, student_feat_cols):
                 except: pass
 
 
-# ------------------------ Main ------------------------
 def main():
     Path(CFG["OUTDIR"]).mkdir(parents=True, exist_ok=True)
 
-    A_df, feat_all_numeric = read_points_table(CFG["POINTS_FILE"], sheet=CFG["SHEET_NAME"],
-                                               target_candidates=CFG["TARGET_COLS"],
-                                               prior_col=CFG["PRIOR_COL"])
+    A_df, feat_all_numeric = read_points_table(
+        CFG["POINTS_FILE"], sheet=CFG["SHEET_NAME"],
+        target_candidates=CFG["TARGET_COLS"],
+        prior_col=CFG["PRIOR_COL"]
+    )
     print(f"样本量: {len(A_df)} | 所有数值型列数: {len(feat_all_numeric)}")
 
     white = [c for c in CFG["STUDENT_WHITELIST"] if c in A_df.columns]
@@ -628,7 +730,8 @@ def main():
 
     print("学生模型使用的可栅格化特征 =", student_feat_cols)
 
-    p_teacher, teacher_metrics = train_teacher(A_df, feat_all_numeric, CFG["TEACHER_MODEL"])
+    teacher_name = CFG["TEACHER_MODEL"][0] if isinstance(CFG["TEACHER_MODEL"], (list, tuple)) else CFG["TEACHER_MODEL"]
+    p_teacher, teacher_metrics = train_teacher(A_df, feat_all_numeric, teacher_name)
     save_artifacts_teacher(p_teacher, teacher_metrics, A_df)
 
     stu_results = train_student_with_pgd(A_df, student_feat_cols, p_teacher, CFG["STUDENT_MODELS"])
