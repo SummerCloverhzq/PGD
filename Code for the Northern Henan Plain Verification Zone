@@ -1,0 +1,565 @@
+import os, json, joblib, warnings, glob, re
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+from sklearn.metrics import roc_auc_score, brier_score_loss
+from sklearn.isotonic import IsotonicRegression
+from sklearn.model_selection import StratifiedShuffleSplit
+
+
+NANSI_OUTDIR = Path(r"I:/博士/A河南+山东论文/outputs_nansihu_distill_pgd")
+MODELS_DIR   = NANSI_OUTDIR / "models"
+
+STUDENT_CHOICE = "xgb"
+
+EXTERNAL_FILES = [r"I:/博士/A河南+山东论文/河南/豫北全数据.xls"]
+SHEET_NAME = 0
+THRESHOLD  = 1.0
+TEST_SIZE_FOR_CAL = 0.8
+RANDOM_STATE = 42
+
+OUTDIR = Path(r"I:/博士/A河南+山东论文/河南/henan_external_eval")
+OUTDIR.mkdir(parents=True, exist_ok=True)
+
+HENAN_RASTER_DIR = Path(r"F:/河南/新建文件夹")
+HENAN_BOUNDARY_SHP = r"I:/博士/A河南+山东论文/河南/作图/研究区县域-新.shp"
+
+FEATURE_RASTER_MAP = {
+    "prior": "prior.tif",
+    "AI": "AI.tif",
+    "LSTD": "LSTD.tif",
+    "LSTN": "LSTN.tif",
+    "ndvi": "NDVI.tif",
+    "NDVI": "NDVI.tif",
+    "NDWI": "NDWI.tif",
+    "VIIRS": "VIIRS.tif",
+    "降雨30天": "降雨30天.tif",
+    "降雨60天": "降雨60天.tif",
+    "dem": "验证区dem.tif",
+    "slope": "slope.tif",
+    "twi": "twi.tif",
+    "flowacc_log": "流量对数.tif",
+    "距河": "距河.tif",
+    "距湖": "距湖.tif",
+    "酸碱": "酸碱.tif",
+}
+
+OUT_TIF_ZERO  = OUTDIR / "Henan_prob_zero_shot_calibrated.tif"
+OUT_TIF_LOCAL = OUTDIR / "Henan_prob_local_recalibrated.tif"
+
+CMAP_RISK = "RdYlGn_r"
+VMIN, VMAX = 0.0, 1.0
+
+F_CANDIDATES   = ["F_mgL", "F", "F-", "氟", "氟化物", "氟（mg/L）", "氟mgL"]
+LON_CANDIDATES = ["lon", "Lon", "LON", "longitude", "Longitude", "经度", "x", "X"]
+LAT_CANDIDATES = ["lat", "Lat", "LAT", "latitude", "Latitude", "纬度", "y", "Y"]
+
+
+def read_student_features(nansi_outdir: Path):
+    js = nansi_outdir / "student_features.json"
+    if js.exists():
+        d = json.loads(js.read_text(encoding="utf-8"))
+        feats = d.get("student_features", None)
+        if feats:
+            return feats
+    return [
+        'prior', 'AI', 'LSTD', 'LSTN', 'ndvi', 'NDWI', 'VIIRS',
+        '降雨30天', '降雨60天', 'dem', 'slope', 'twi',
+        'flowacc_log', '距河', '距湖', '酸碱'
+    ]
+
+def load_models_and_calibrator(models_dir: Path, learner: str):
+    mdl_paths = sorted(glob.glob(str(models_dir / f"student_{learner}_fold*.joblib")))
+    if len(mdl_paths) == 0:
+        raise FileNotFoundError(f"未在 {models_dir} 找到 student_{learner}_fold*.joblib")
+    models = [joblib.load(p) for p in mdl_paths]
+
+    iso_path = models_dir / f"student_{learner}_isotonic.joblib"
+    if not iso_path.exists():
+        raise FileNotFoundError(f"缺失等值回归校准器：{iso_path}")
+    iso = joblib.load(iso_path)
+    return models, iso
+
+def _find_first_column(df, candidates):
+    lower_map = {c.lower(): c for c in df.columns}
+    for c in candidates:
+        if c in df.columns:
+            return c
+        cl = c.lower()
+        if cl in lower_map:
+            return lower_map[cl]
+    return None
+
+def read_external_tables(paths, sheet=0, features=None):
+    dfs = []
+    for p in paths:
+        pth = Path(p)
+        if not pth.exists():
+            print(f"[WARN] 找不到外部数据：{pth}，跳过。")
+            continue
+
+        if pth.suffix.lower() in [".xls", ".xlsx"]:
+            df = pd.read_excel(pth, sheet_name=sheet)
+        else:
+            df = pd.read_csv(pth, encoding="utf-8", engine="python")
+
+        fcol = _find_first_column(df, F_CANDIDATES)
+        if fcol is None:
+            raise ValueError(f"{pth} 中未找到氟浓度列，请检查列名：{F_CANDIDATES}")
+        df["F_mgL"] = pd.to_numeric(df[fcol], errors="coerce")
+
+        lon_col = _find_first_column(df, LON_CANDIDATES)
+        lat_col = _find_first_column(df, LAT_CANDIDATES)
+        if lon_col is None or lat_col is None:
+            raise ValueError(f"{pth} 中未找到经纬度列，请确认列：{LON_CANDIDATES}/{LAT_CANDIDATES}")
+        df["lon"] = pd.to_numeric(df[lon_col], errors="coerce")
+        df["lat"] = pd.to_numeric(df[lat_col], errors="coerce")
+
+        if features is not None:
+            if ("NDVI" in features) and ("NDVI" not in df.columns) and ("ndvi" in df.columns):
+                df["NDVI"] = df["ndvi"]
+            if ("ndvi" in features) and ("ndvi" not in df.columns) and ("NDVI" in df.columns):
+                df["ndvi"] = df["NDVI"]
+            for f in features:
+                if f not in df.columns:
+                    df[f] = np.nan
+
+        dfs.append(df)
+
+    if len(dfs) == 0:
+        raise RuntimeError("未成功读取任何外部区表格。")
+
+    df_all = pd.concat(dfs, axis=0, ignore_index=True)
+    df_all = df_all.dropna(subset=["F_mgL", "lon", "lat"])
+    if df_all.empty:
+        raise RuntimeError("外部区数据在去除缺失 F_mgL/lon/lat 后为空，请检查数据。")
+
+    df_all["y"] = (df_all["F_mgL"] > THRESHOLD).astype(int)
+    df_all = df_all.reset_index(drop=True)
+    return df_all
+
+
+def ece_score(y_true, y_prob, n_bins=10):
+    bins = np.linspace(0, 1, n_bins + 1)
+    idx = np.digitize(y_prob, bins) - 1
+    n = len(y_true)
+    ece = 0.0
+    for b in range(n_bins):
+        m = (idx == b)
+        if m.sum() == 0:
+            continue
+        ece += m.sum() / n * abs(y_prob[m].mean() - y_true[m].mean())
+    return ece
+
+def _calibration_points(y_true, y_prob, n_bins=10):
+    bins = np.linspace(0, 1, n_bins + 1)
+    idx = np.digitize(y_prob, bins) - 1
+    xs, ys = [], []
+    for b in range(n_bins):
+        m = (idx == b)
+        if m.sum() == 0:
+            continue
+        xs.append(y_prob[m].mean())
+        ys.append(y_true[m].mean())
+    return np.array(xs), np.array(ys)
+
+
+def _sanitize_name(x: str) -> str:
+    x = x.strip()
+    x = re.sub(r"[\\/:*?\"<>|]", "_", x)
+    return x
+
+def _get_raster_path(raster_dir: Path, feat: str) -> Path:
+    if feat in FEATURE_RASTER_MAP:
+        v = FEATURE_RASTER_MAP[feat]
+        pv = Path(v)
+        if pv.is_absolute():
+            return pv
+        return raster_dir / v
+
+    cand = raster_dir / f"{_sanitize_name(feat)}.tif"
+    if cand.exists():
+        return cand
+
+    feat_low = _sanitize_name(feat).lower()
+    for fp in raster_dir.glob("*.tif"):
+        if fp.stem.lower() == feat_low:
+            return fp
+    return cand
+
+COMMON_SENTINELS = np.array([
+    -9999, -999, -32768, -3.4028235e38, 3.4028235e38,
+    1.0e20, -1.0e20, 65535, 32767
+], dtype="float64")
+
+def infer_extra_nodata_values(src, sample_win=256, max_check=6, ratio_thr=0.25):
+    try:
+        from rasterio.windows import Window
+    except Exception:
+        return set()
+
+    h, w = src.height, src.width
+    if h <= 0 or w <= 0:
+        return set()
+
+    wins = []
+    wins.append(Window(0, 0, min(sample_win, w), min(sample_win, h)))
+    wins.append(Window(max(0, w - sample_win), 0, min(sample_win, w), min(sample_win, h)))
+    wins.append(Window(0, max(0, h - sample_win), min(sample_win, w), min(sample_win, h)))
+    wins.append(Window(max(0, w - sample_win), max(0, h - sample_win), min(sample_win, w), min(sample_win, h)))
+    wins.append(Window(max(0, (w - sample_win)//2), max(0, (h - sample_win)//2),
+                       min(sample_win, w), min(sample_win, h)))
+    wins = wins[:max_check]
+
+    vals = []
+    nd = src.nodata
+    for win in wins:
+        a = src.read(1, window=win, masked=False).astype("float64", copy=False)
+        if nd is not None and np.isfinite(nd):
+            a = np.where(a == nd, np.nan, a)
+        a = a[np.isfinite(a)]
+        if a.size > 0:
+            vals.append(a)
+
+    if not vals:
+        return set()
+    v = np.concatenate(vals)
+    if v.size == 0:
+        return set()
+
+    extra = set()
+    extra.update(v[np.abs(v) > 1e30].tolist())
+
+    for s in COMMON_SENTINELS:
+        if not np.isfinite(s):
+            continue
+        if np.mean(v == s) >= ratio_thr:
+            extra.add(float(s))
+
+    if v.size >= 20000:
+        vv = np.round(v, 6)
+        uniq, cnt = np.unique(vv, return_counts=True)
+        imax = np.argmax(cnt)
+        mode_val = float(uniq[imax])
+        mode_ratio = cnt[imax] / max(1, vv.size)
+        if mode_ratio >= 0.35:
+            if (abs(mode_val) > 1e6) or (mode_val in COMMON_SENTINELS) or (abs(mode_val) > 1e30):
+                extra.add(mode_val)
+
+    return extra
+
+def clean_abnormal_nodata(a_float32, extra_vals, hard_abs_thr=1e30):
+    a = a_float32
+
+    bad = np.isfinite(a) & (np.abs(a) > hard_abs_thr)
+    if np.any(bad):
+        a = a.copy()
+        a[bad] = np.nan
+
+    if extra_vals:
+        if a.base is None:
+            a = a.copy()
+        for v in extra_vals:
+            if abs(v) > 1e20:
+                m = np.isfinite(a) & np.isclose(a, v, rtol=0, atol=1e22)
+            else:
+                m = np.isfinite(a) & (a == v)
+            if np.any(m):
+                a[m] = np.nan
+
+    return a
+
+
+def predict_probability_surfaces_from_rasters(
+    raster_dir: Path,
+    features,
+    models,
+    iso_zero_shot,
+    iso_local,
+    out_tif_zero: Path,
+    out_tif_local: Path,
+    blocksize: int = 512
+):
+    try:
+        import rasterio
+        from rasterio.windows import Window
+        from rasterio.vrt import WarpedVRT
+        from rasterio.enums import Resampling
+    except Exception as e:
+        raise ImportError("需要 rasterio（pip install rasterio）。") from e
+
+    DEST_NODATA = -9999.0
+
+    raster_paths = [_get_raster_path(raster_dir, f) for f in features]
+    missing = [str(p) for p in raster_paths if not Path(p).exists()]
+    if missing:
+        raise FileNotFoundError("缺少以下特征栅格：\n" + "\n".join(missing))
+
+    if "dem" not in features:
+        raise ValueError("features 中没有 'dem'，无法用 dem 做参考。")
+    dem_idx = features.index("dem")
+    dem_path = raster_paths[dem_idx]
+
+    ref_src = rasterio.open(str(dem_path))
+    ref_crs = ref_src.crs
+    ref_transform = ref_src.transform
+    ref_w, ref_h = ref_src.width, ref_src.height
+
+    profile = ref_src.profile.copy()
+    profile.update(dtype="float32", count=1, nodata=DEST_NODATA, compress="lzw")
+
+    for fp in [out_tif_zero, out_tif_local]:
+        try:
+            if fp.exists():
+                fp.unlink()
+        except Exception:
+            pass
+
+    def resampling_for_feat(_feat: str):
+        return Resampling.bilinear
+
+    srcs = []
+    extra_nodata_per_feat = []
+    for feat, p in zip(features, raster_paths):
+        s = rasterio.open(str(p))
+        srcs.append(s)
+        extra = infer_extra_nodata_values(s, sample_win=256, max_check=6, ratio_thr=0.25)
+        extra_nodata_per_feat.append(extra)
+        if extra:
+            show = sorted(list(extra))
+            print(f"[CLEAN] {feat}: extra NoData = {show[:6]}{'...' if len(show)>6 else ''}")
+
+    vrts = []
+    for feat, s in zip(features, srcs):
+        vrt = WarpedVRT(
+            s,
+            crs=ref_crs,
+            transform=ref_transform,
+            width=ref_w,
+            height=ref_h,
+            resampling=resampling_for_feat(feat),
+            src_nodata=s.nodata,
+            nodata=DEST_NODATA,
+            dtype="float32"
+        )
+        vrts.append(vrt)
+
+    dst_zero  = rasterio.open(str(out_tif_zero),  "w", **profile)
+    dst_local = rasterio.open(str(out_tif_local), "w", **profile)
+
+    for r0 in range(0, ref_h, blocksize):
+        h = min(blocksize, ref_h - r0)
+        for c0 in range(0, ref_w, blocksize):
+            w = min(blocksize, ref_w - c0)
+            win = Window(c0, r0, w, h)
+
+            arrs = []
+            for i, vrt in enumerate(vrts):
+                a = vrt.read(1, window=win, out_dtype="float32", masked=False)
+                a = np.where(a == DEST_NODATA, np.nan, a).astype("float32", copy=False)
+                a = clean_abnormal_nodata(a, extra_vals=extra_nodata_per_feat[i], hard_abs_thr=1e30)
+                arrs.append(a)
+
+            dem_blk = arrs[dem_idx]
+            mask_out = ~np.isfinite(dem_blk)
+
+            n_pix = w * h
+            X_blk = pd.DataFrame({features[i]: arrs[i].reshape(-1) for i in range(len(features))})
+
+            p_raw = np.zeros(n_pix, dtype="float32")
+            for mdl in models:
+                p_raw += np.clip(mdl.predict(X_blk), 0.0, 1.0).astype("float32")
+            p_raw /= max(1, len(models))
+
+            p0 = iso_zero_shot.predict(p_raw).astype("float32").reshape(h, w)
+            p0[mask_out] = DEST_NODATA
+            dst_zero.write(p0, 1, window=win)
+
+            pl = iso_local.predict(p_raw).astype("float32").reshape(h, w)
+            pl[mask_out] = DEST_NODATA
+            dst_local.write(pl, 1, window=win)
+
+    dst_zero.close()
+    dst_local.close()
+
+    for vrt in vrts:
+        vrt.close()
+    for s in srcs:
+        s.close()
+    ref_src.close()
+
+    return out_tif_zero, out_tif_local, ref_crs
+
+
+def _read_raster_for_plot(tif_path: Path):
+    import rasterio
+    from rasterio.plot import plotting_extent
+    with rasterio.open(str(tif_path)) as src:
+        arr = src.read(1)
+        nd = src.nodata
+        if nd is not None:
+            arr = np.ma.masked_equal(arr, nd)
+        extent = plotting_extent(src)
+        crs = src.crs
+    return arr, extent, crs
+
+def _plot_surface(ax, tif_path: Path, title: str, df_points: pd.DataFrame, boundary_shp=None):
+    arr, extent, raster_crs = _read_raster_for_plot(tif_path)
+
+    im = ax.imshow(arr, extent=extent, origin="upper", cmap=CMAP_RISK, vmin=VMIN, vmax=VMAX)
+
+    if boundary_shp is not None:
+        try:
+            import geopandas as gpd
+            gdf = gpd.read_file(boundary_shp)
+            if raster_crs is not None and gdf.crs is not None and str(gdf.crs) != str(raster_crs):
+                gdf = gdf.to_crs(raster_crs)
+            gdf.boundary.plot(ax=ax, linewidth=1.0, color="k")
+        except Exception as e:
+            print(f"[WARN] 边界叠加失败：{e}")
+
+    xs = df_points["lon"].values
+    ys = df_points["lat"].values
+    try:
+        import geopandas as gpd
+        from shapely.geometry import Point
+        gpts = gpd.GeoDataFrame(df_points.copy(),
+                                geometry=[Point(x, y) for x, y in zip(xs, ys)],
+                                crs="EPSG:4326")
+        if raster_crs is not None and str(raster_crs) != "EPSG:4326":
+            gpts = gpts.to_crs(raster_crs)
+        xs = gpts.geometry.x.values
+        ys = gpts.geometry.y.values
+    except Exception:
+        pass
+
+    ax.scatter(xs, ys, s=10, facecolors="none", edgecolors="k", linewidths=0.3, alpha=0.7)
+    high = (df_points["y"].values == 1)
+    ax.scatter(xs[high], ys[high], marker="^", s=42, facecolors="none",
+               edgecolors="red", linewidths=1.0, label="High-F wells")
+
+    ax.set_title(title)
+    ax.set_xlabel("X")
+    ax.set_ylabel("Y")
+    ax.legend(loc="lower right", frameon=True)
+    return im
+
+def plot_transfer_figure_zero_vs_local(
+    df_all: pd.DataFrame,
+    tif_zero: Path,
+    tif_local: Path,
+    y_te: np.ndarray,
+    p_zero_te: np.ndarray,
+    p_local_te: np.ndarray,
+    out_png: Path
+):
+    auc_zero  = roc_auc_score(y_te, p_zero_te)
+    auc_local = roc_auc_score(y_te, p_local_te)
+    brier_zero  = brier_score_loss(y_te, p_zero_te)
+    brier_local = brier_score_loss(y_te, p_local_te)
+    ece_zero  = ece_score(y_te, p_zero_te, n_bins=10)
+    ece_local = ece_score(y_te, p_local_te, n_bins=10)
+
+    x0, y0 = _calibration_points(y_te, p_zero_te, 10)
+    x1, y1 = _calibration_points(y_te, p_local_te, 10)
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 5))
+    axA, axB, axC = axes
+
+    im0 = _plot_surface(axA, tif_zero,  f"(a) Zero-shot (N={len(df_all)})", df_all, HENAN_BOUNDARY_SHP)
+    im1 = _plot_surface(axB, tif_local, f"(b) Local recal (20% fit)",      df_all, HENAN_BOUNDARY_SHP)
+
+    cb = fig.colorbar(im1, ax=[axA, axB], fraction=0.035, pad=0.02)
+    cb.set_label("Exceedance probability (F > 1.0 mg/L)")
+
+    axC.plot([0, 1], [0, 1], "--", color="gray", linewidth=1, label="Perfect")
+    axC.plot(x0, y0, "o-", linewidth=2, label=f"Zero-shot (AUC={auc_zero:.3f}, ECE={ece_zero:.3f})")
+    axC.plot(x1, y1, "s-", linewidth=2, label=f"Local (AUC={auc_local:.3f}, ECE={ece_local:.3f})")
+    axC.set_title("(c) Reliability")
+    axC.set_xlabel("Predicted probability")
+    axC.set_ylabel("Observed frequency")
+    axC.set_xlim(0, 1)
+    axC.set_ylim(0, 1)
+    axC.legend(loc="upper left", frameon=True)
+    axC.set_aspect("equal", adjustable="box")
+
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=300)
+    plt.close()
+
+    metrics = {
+        "N_ext": len(df_all),
+        "N_test": len(y_te),
+        "AUC_zero": auc_zero,
+        "AUC_local": auc_local,
+        "Brier_zero": brier_zero,
+        "Brier_local": brier_local,
+        "ECE_zero": ece_zero,
+        "ECE_local": ece_local,
+        "ΔBrier": brier_zero - brier_local,
+        "ΔECE": ece_zero - ece_local,
+        "learner": STUDENT_CHOICE
+    }
+    pd.DataFrame([metrics]).to_csv(OUTDIR / "henan_transfer_metrics.csv", index=False, encoding="utf-8-sig")
+    print(f"[OK] Figure saved: {out_png}")
+    print("[OK] Metrics:", metrics)
+
+
+if __name__ == "__main__":
+    FEATURES = read_student_features(NANSI_OUTDIR)
+    print("使用学生特征：", FEATURES)
+
+    models, iso_nansi = load_models_and_calibrator(MODELS_DIR, STUDENT_CHOICE)
+    print(f"加载 {STUDENT_CHOICE} 折模型 {len(models)} 个 + Nansi 等值回归校准器。")
+
+    df = read_external_tables(EXTERNAL_FILES, sheet=SHEET_NAME, features=FEATURES)
+    X = df[FEATURES].copy()
+    y = df["y"].astype(int).values
+    print(f"外部区样本量 N_ext = {len(df)}")
+
+    p_raw = np.zeros(len(X), dtype=float)
+    for m in models:
+        p_raw += np.clip(m.predict(X), 0.0, 1.0)
+    p_raw /= max(1, len(models))
+    p_cal_nansi = iso_nansi.predict(p_raw)
+
+    sss = StratifiedShuffleSplit(n_splits=1, test_size=TEST_SIZE_FOR_CAL, random_state=RANDOM_STATE)
+    tr_idx, te_idx = next(sss.split(X, y))
+    iso_local = IsotonicRegression(out_of_bounds="clip")
+    iso_local.fit(p_raw[tr_idx], y[tr_idx])
+
+    y_te = y[te_idx]
+    p_zero_te  = p_cal_nansi[te_idx]
+    p_local_te = iso_local.predict(p_raw[te_idx])
+
+    if not (HENAN_RASTER_DIR.exists() and HENAN_RASTER_DIR.is_dir()):
+        raise FileNotFoundError(f"HENAN_RASTER_DIR 不存在或不是文件夹：{HENAN_RASTER_DIR}")
+
+    print(f"[RUN] Generating probability surfaces (zero + local) aligned to DEM: {FEATURE_RASTER_MAP.get('dem','dem.tif')}")
+    tif_zero, tif_local, crs = predict_probability_surfaces_from_rasters(
+        raster_dir=HENAN_RASTER_DIR,
+        features=FEATURES,
+        models=models,
+        iso_zero_shot=iso_nansi,
+        iso_local=iso_local,
+        out_tif_zero=OUT_TIF_ZERO,
+        out_tif_local=OUT_TIF_LOCAL,
+        blocksize=512
+    )
+    print(f"[OK] Zero-shot tif : {tif_zero}")
+    print(f"[OK] Local tif    : {tif_local}")
+
+    out_png = OUTDIR / "Figure5_Henan_zero_vs_local.png"
+    plot_transfer_figure_zero_vs_local(
+        df_all=df,
+        tif_zero=tif_zero,
+        tif_local=tif_local,
+        y_te=y_te,
+        p_zero_te=p_zero_te,
+        p_local_te=p_local_te,
+        out_png=out_png
+    )
